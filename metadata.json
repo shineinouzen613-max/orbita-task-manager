@@ -1,0 +1,6 @@
+{
+  "name": "Orbit Task Manager",
+  "description": "Minimalist project management, daily task tracking, scheduling timeline, and reminders workspace.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

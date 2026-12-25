@@ -1,0 +1,296 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Shared hardened primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidDateString(val) {
+      return val is string && val.size() == 10 && val.matches('^\\d{4}-\\d{2}-\\d{2}$');
+    }
+
+    function isValidTimeString(val) {
+      return val is string && val.size() == 5 && val.matches('^\\d{2}:\\d{2}$');
+    }
+
+    function isValidOptionalTime(val) {
+      return val is string && val.size() <= 5 && val.matches('^(|\\d{2}:\\d{2})$');
+    }
+
+    function isValidOptionalId(val) {
+      return val is string && val.size() <= 128 && val.matches('^(|[a-zA-Z0-9_\\-]+)$');
+    }
+
+    function projectExistsAfter(userId, projectId) {
+      return existsAfter(/databases/$(database)/documents/users/$(userId)/projects/$(projectId));
+    }
+
+    // Validation blueprint: UserProfile (no email/PII stored)
+    function isValidUserProfile(data, userId) {
+      return data.uid is string
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && isValidId(data.uid)
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 60
+        && data.initials is string
+        && data.initials.size() >= 1
+        && data.initials.size() <= 3
+        && data.avatarTone in ['charcoal', 'slate', 'sage', 'amber', 'rose']
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation blueprint: Project
+    function isValidProject(data, userId) {
+      return isValidId(data.id)
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 80
+        && data.description is string
+        && data.description.size() <= 240
+        && data.icon in ['gamepad', 'pie', 'layers', 'compass', 'code', 'palette', 'briefcase', 'target']
+        && data.theme in ['dark', 'light', 'ice']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation blueprint: Task
+    function isValidTask(data, userId) {
+      return isValidId(data.id)
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.projectId)
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 120
+        && data.description is string
+        && data.description.size() <= 400
+        && data.priority in ['low', 'medium', 'high']
+        && isValidDateString(data.dueDate)
+        && data.completed is bool
+        && isValidOptionalTime(data.reminderTime)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation blueprint: ScheduleEvent
+    function isValidEvent(data, userId) {
+      return isValidId(data.id)
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidOptionalId(data.projectId)
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 100
+        && data.description is string
+        && data.description.size() <= 280
+        && isValidDateString(data.date)
+        && isValidTimeString(data.startTime)
+        && isValidTimeString(data.endTime)
+        && data.featured is bool
+        && data.completed is bool
+        && data.participants is list
+        && data.participants.size() <= 8
+        && (data.participants.size() == 0 || (data.participants[0] is string && data.participants[0].size() <= 4))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation blueprint: Reminder
+    function isValidReminder(data, userId) {
+      return isValidId(data.id)
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidOptionalId(data.projectId)
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 120
+        && data.notes is string
+        && data.notes.size() <= 280
+        && isValidDateString(data.date)
+        && isValidTimeString(data.time)
+        && data.dismissed is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // User profile document (strictly owner-only, no list)
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && incoming().keys().hasAll(['uid', 'displayName', 'initials', 'avatarTone', 'updatedAt'])
+        && incoming().keys().hasOnly(['uid', 'displayName', 'initials', 'avatarTone', 'updatedAt'])
+        && isValidUserProfile(incoming(), userId)
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'initials', 'avatarTone', 'updatedAt']);
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      // Projects subcollection
+      match /projects/{projectId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(projectId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(projectId)
+          && incoming().id == projectId
+          && incoming().keys().hasAll(['id', 'ownerId', 'name', 'description', 'icon', 'theme', 'createdAt', 'updatedAt'])
+          && incoming().keys().hasOnly(['id', 'ownerId', 'name', 'description', 'icon', 'theme', 'createdAt', 'updatedAt'])
+          && isValidProject(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(projectId)
+          && isValidProject(incoming(), userId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'icon', 'theme', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(projectId);
+      }
+
+      // Tasks subcollection
+      match /tasks/{taskId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(taskId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(taskId)
+          && incoming().id == taskId
+          && incoming().keys().hasAll(['id', 'ownerId', 'projectId', 'title', 'description', 'priority', 'dueDate', 'completed', 'reminderTime', 'createdAt', 'updatedAt'])
+          && incoming().keys().hasOnly(['id', 'ownerId', 'projectId', 'title', 'description', 'priority', 'dueDate', 'completed', 'reminderTime', 'createdAt', 'updatedAt'])
+          && isValidTask(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && projectExistsAfter(userId, incoming().projectId);
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(taskId)
+          && isValidTask(incoming(), userId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action: Toggle completion
+            incoming().diff(existing()).affectedKeys().hasOnly(['completed', 'updatedAt']) ||
+            // Action: Full edit
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly(['projectId', 'title', 'description', 'priority', 'dueDate', 'completed', 'reminderTime', 'updatedAt'])
+              && (incoming().projectId == existing().projectId || projectExistsAfter(userId, incoming().projectId))
+            )
+          );
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(taskId);
+      }
+
+      // Events subcollection
+      match /events/{eventId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(eventId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(eventId)
+          && incoming().id == eventId
+          && incoming().keys().hasAll(['id', 'ownerId', 'projectId', 'title', 'description', 'date', 'startTime', 'endTime', 'featured', 'completed', 'participants', 'createdAt', 'updatedAt'])
+          && incoming().keys().hasOnly(['id', 'ownerId', 'projectId', 'title', 'description', 'date', 'startTime', 'endTime', 'featured', 'completed', 'participants', 'createdAt', 'updatedAt'])
+          && isValidEvent(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (incoming().projectId == '' || projectExistsAfter(userId, incoming().projectId));
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(eventId)
+          && isValidEvent(incoming(), userId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action: Toggle completion
+            incoming().diff(existing()).affectedKeys().hasOnly(['completed', 'updatedAt']) ||
+            // Action: Full edit
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly(['projectId', 'title', 'description', 'date', 'startTime', 'endTime', 'featured', 'completed', 'participants', 'updatedAt'])
+              && (incoming().projectId == '' || incoming().projectId == existing().projectId || projectExistsAfter(userId, incoming().projectId))
+            )
+          );
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(eventId);
+      }
+
+      // Reminders subcollection
+      match /reminders/{reminderId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(reminderId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(reminderId)
+          && incoming().id == reminderId
+          && incoming().keys().hasAll(['id', 'ownerId', 'projectId', 'title', 'notes', 'date', 'time', 'dismissed', 'createdAt', 'updatedAt'])
+          && incoming().keys().hasOnly(['id', 'ownerId', 'projectId', 'title', 'notes', 'date', 'time', 'dismissed', 'createdAt', 'updatedAt'])
+          && isValidReminder(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (incoming().projectId == '' || projectExistsAfter(userId, incoming().projectId));
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(reminderId)
+          && isValidReminder(incoming(), userId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action: Toggle dismissed
+            incoming().diff(existing()).affectedKeys().hasOnly(['dismissed', 'updatedAt']) ||
+            // Action: Full edit
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly(['projectId', 'title', 'notes', 'date', 'time', 'dismissed', 'updatedAt'])
+              && (incoming().projectId == '' || incoming().projectId == existing().projectId || projectExistsAfter(userId, incoming().projectId))
+            )
+          );
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(reminderId);
+      }
+    }
+  }
+}
